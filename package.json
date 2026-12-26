@@ -1,0 +1,43 @@
+{
+  "name": "@local/voice-call",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Voice call mode: speak to the agent, send automatically, and hear replies aloud.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/locdown2311/dsh-voice-call.git"
+  },
+  "homepage": "https://github.com/locdown2311/dsh-voice-call#readme",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "scripts",
+    "README.md",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node test/host.test.mjs && node test/client.test.mjs"
+  },
+  "engines": { "dsh": "^0.4.0-alpha.1" }
+}
