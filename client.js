@@ -799,6 +799,7 @@ window.__ModuleLoader__.load({
       let speechWorkerActive = false
       let speechHasEnqueued = false
       let speechCharsEnqueued = 0
+      let spokenChunks = new Set()
       let playbackResolve = null
       let capture = null
       let micStream = null
@@ -848,6 +849,7 @@ window.__ModuleLoader__.load({
         speechWorkerActive = false
         speechHasEnqueued = false
         speechCharsEnqueued = 0
+        spokenChunks = new Set()
         playbackResolve = null
       }
 
@@ -1258,8 +1260,11 @@ window.__ModuleLoader__.load({
         const nodes = assistantNodes(current.chat)
           .filter((node) => node.seq > replyBaseline && node.text)
           .sort((left, right) => left.seq - right.seq)
-        for (const node of nodes) {
-          if (speechNodeSeq !== null && node.seq < speechNodeSeq) continue
+        // Follow only the newest assistant step. Older steps may be tool
+        // preambles or repeated projections of the same reply; speaking all
+        // of them makes the same phrase come out twice.
+        const node = nodes.length > 0 ? nodes[nodes.length - 1] : null
+        if (node && (speechNodeSeq === null || node.seq >= speechNodeSeq)) {
           if (node.seq !== speechNodeSeq) {
             if (speechNodeSeq !== null) consumeSpeech(speechRaw, true)
             speechNodeSeq = node.seq
@@ -1310,6 +1315,8 @@ window.__ModuleLoader__.load({
       function enqueueSpeechChunk(chunk) {
         const text = String(chunk || '').trim()
         if (!text) return
+        const normalized = text.toLocaleLowerCase('pt-BR').replace(/\s+/g, ' ').trim()
+        if (!normalized || spokenChunks.has(normalized)) return
         const maxChars = Number(targetRuntime.getState().maxSpeakChars) || 1800
         const remaining = maxChars - speechCharsEnqueued
         if (remaining <= 0) {
@@ -1318,6 +1325,7 @@ window.__ModuleLoader__.load({
         }
         const piece = text.length > remaining ? text.slice(0, remaining) : text
         if (!piece) return
+        spokenChunks.add(normalized)
         speechQueue.push(piece)
         speechCharsEnqueued += piece.length
         speechHasEnqueued = true

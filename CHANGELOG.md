@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1 — 2026-12-27
+
+- Corrige a fala repetida no streaming: o cliente agora acompanha apenas o
+  passo mais recente do assistente, em vez de percorrer todos os nós após o
+  envio, e ignora frases idênticas já enfileiradas na mesma resposta.
+- Adiciona testes de regressão para nós duplicados e para o streaming
+  incremental da resposta que havia repetido.
+
 ## 1.2.0 — 2026-12-27
 
 - Novo motor **Kokoro local**, com as vozes brasileiras `pf_dora` (Dora,

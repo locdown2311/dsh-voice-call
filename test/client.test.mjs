@@ -91,6 +91,23 @@ test('streaming speech takes complete sentences, skips code and waits for the re
   assert.deepEqual(openCodeEnd.chunks, [])
 })
 
+test('incremental streaming of the same reply never repeats a sentence', () => {
+  const text = 'Que bom! 😄 Então deixamos a **Dora (Kokoro)** como voz padrão. Se quiser, posso ajustar a velocidade da fala ou testar as vozes masculinas Alex e Santa.'
+  let cursor = 0
+  const chunks = []
+  for (let index = 1; index <= text.length; index += 1) {
+    const result = internals.takeSpeakableChunks(text.slice(0, index), cursor, false)
+    cursor = result.cursor
+    chunks.push(...result.chunks)
+  }
+  chunks.push(...internals.takeSpeakableChunks(text, cursor, true).chunks)
+  assert.deepEqual(chunks, [
+    'Que bom!',
+    '😄 Então deixamos a Dora (Kokoro) como voz padrão.',
+    'Se quiser, posso ajustar a velocidade da fala ou testar as vozes masculinas Alex e Santa.',
+  ])
+})
+
 test('reply selection waits for the final settled assistant message after the baseline', () => {
   const node = (seq, status, text) => ({ anchorSeq: seq, data: { status, blocks: [{ kind: 'text', text }] } })
   const oldChat = { nodes: { values: () => [node(10, 'settled', 'antiga')] } }
@@ -306,6 +323,7 @@ test('call controller transcribes, submits, speaks the final reply and listens a
       values: () => [
         node(10, 'settled', 'antiga'),
         node(16, 'settled', 'Olá! O agente está falando agora.'),
+        node(18, 'settled', 'Olá! O agente está falando agora.'),
       ],
     },
   }
@@ -314,6 +332,7 @@ test('call controller transcribes, submits, speaks the final reply and listens a
       values: () => [
         node(10, 'settled', 'antiga'),
         node(16, 'running', 'Olá! O agente está falando agora.'),
+        node(18, 'running', 'Olá! O agente está falando agora.'),
       ],
     },
   }
