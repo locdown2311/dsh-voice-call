@@ -1,6 +1,6 @@
 {
   "name": "@local/voice-call",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Voice call mode: speak to the agent, send automatically, and hear replies aloud.",
   "type": "module",

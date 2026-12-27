@@ -679,6 +679,80 @@ window.__ModuleLoader__.load({
         .trim()
     }
 
+    /**
+     * Take complete speakable sentences from a growing assistant message.
+     * Code fences are skipped and an unfinished sentence waits for more text.
+     */
+    function takeSpeakableChunks(raw, cursor, final) {
+      const source = typeof raw === 'string' ? raw : ''
+      const chunks = []
+      let index = Math.max(0, Math.min(Number(cursor) || 0, source.length))
+      const length = source.length
+      while (index < length) {
+        while (index < length && /\s/.test(source[index])) index += 1
+        if (index >= length) break
+        if (source.startsWith('```', index)) {
+          const close = source.indexOf('```', index + 3)
+          if (close === -1) {
+            if (final) index = length
+            break
+          }
+          index = close + 3
+          continue
+        }
+        let scan = index
+        let inlineCode = false
+        let boundary = -1
+        while (scan < length) {
+          if (source.startsWith('```', scan)) {
+            boundary = scan
+            break
+          }
+          const character = source[scan]
+          if (character === '`') {
+            inlineCode = !inlineCode
+            scan += 1
+            continue
+          }
+          if (!inlineCode && character === '\n') {
+            boundary = scan + 1
+            break
+          }
+          if (!inlineCode && (character === '.' || character === '!' || character === '?' || character === '…')) {
+            const next = source[scan + 1]
+            if (next === undefined) {
+              if (final) {
+                boundary = scan + 1
+                break
+              }
+              scan += 1
+              continue
+            }
+            if (/\s/.test(next)) {
+              const candidate = source.slice(index, scan).trim()
+              if (!(character === '.' && /^\d+$/.test(candidate))) {
+                boundary = scan + 1
+                break
+              }
+            }
+          }
+          scan += 1
+        }
+        if (boundary === -1) {
+          if (!final) break
+          boundary = length
+        }
+        if (boundary <= index) {
+          index = boundary + 1
+          continue
+        }
+        const speech = toSpeechText(source.slice(index, boundary))
+        if (speech) chunks.push(speech)
+        index = boundary
+      }
+      return { chunks, cursor: index }
+    }
+
     function microphoneErrorCode(error) {
       if (error && error.name === 'NotAllowedError') return 'mic-permission'
       if (error && (error.name === 'NotFoundError' || error.name === 'OverconstrainedError')) return 'mic-missing'
@@ -700,6 +774,16 @@ window.__ModuleLoader__.load({
       let sawRunning = false
       let speakId = 0
       let ttsAbort = null
+      let awaitingReply = false
+      let replyFinished = false
+      let speechNodeSeq = null
+      let speechCursor = 0
+      let speechRaw = ''
+      let speechQueue = []
+      let speechWorkerActive = false
+      let speechHasEnqueued = false
+      let speechCharsEnqueued = 0
+      let playbackResolve = null
       let capture = null
       let micStream = null
       let pendingFrames = []
@@ -709,6 +793,7 @@ window.__ModuleLoader__.load({
       let monitorArmedAt = 0
       let bargeThreshold = 0.035
       let bargeHoldMs = 180
+      let utteranceEndDelayMs = 300
 
       const set = (patch) => targetRuntime.set(patch)
 
@@ -717,6 +802,11 @@ window.__ModuleLoader__.load({
         if (ttsAbort) {
           try { ttsAbort.abort() } catch { /* already aborted */ }
           ttsAbort = null
+        }
+        if (playbackResolve) {
+          const resolve = playbackResolve
+          playbackResolve = null
+          resolve(false)
         }
         if (audio) {
           audio.onended = null
@@ -728,6 +818,21 @@ window.__ModuleLoader__.load({
           try { URL.revokeObjectURL(audioUrl) } catch { /* already revoked */ }
           audioUrl = null
         }
+        speechQueue = []
+        speechWorkerActive = false
+      }
+
+      function resetReplyTracking() {
+        awaitingReply = false
+        replyFinished = false
+        speechNodeSeq = null
+        speechCursor = 0
+        speechRaw = ''
+        speechQueue = []
+        speechWorkerActive = false
+        speechHasEnqueued = false
+        speechCharsEnqueued = 0
+        playbackResolve = null
       }
 
       function closeCapture() {
@@ -785,6 +890,7 @@ window.__ModuleLoader__.load({
         if (session) closeSession(session)
         closeCapture()
         stopAudio()
+        resetReplyTracking()
       }
 
       function fail(code) {
@@ -835,7 +941,7 @@ window.__ModuleLoader__.load({
           if (active && !disposed && session === current && !current.finishing) {
             finishUtterance(current, false)
           }
-        }, 650)
+        }, utteranceEndDelayMs)
       }
 
       function onServerMessage(current, event) {
@@ -960,6 +1066,7 @@ window.__ModuleLoader__.load({
           .map((frame) => frame.b64)
           .slice(-30)
         stopAudio()
+        resetReplyTracking()
         cancelActiveTurn()
         set({ reply: '', notice: null, interim: '', transcript: '' })
         void openListening(id, preRoll)
@@ -1035,6 +1142,7 @@ window.__ModuleLoader__.load({
           set({ maxSpeakChars: Number(config.maxSpeakChars) || 1800 })
           bargeThreshold = Number(config.bargeInThreshold) || 0.035
           bargeHoldMs = Number(config.bargeInHoldMs) || 180
+          utteranceEndDelayMs = Number(config.utteranceEndDelayMs) || 300
           if (targetRuntime.getState().voices.length === 0) void refreshVoices(id)
           await ensureCapture(id, config)
           await openSocket(id, config, tokenData.token)
@@ -1091,6 +1199,8 @@ window.__ModuleLoader__.load({
 
       function submitTranscript(text) {
         replyBaseline = latestAssistantSeq(live.current.chat)
+        resetReplyTracking()
+        awaitingReply = true
         sawRunning = false
         if (emptyReplyTimer) {
           clearTimeout(emptyReplyTimer)
@@ -1119,118 +1229,192 @@ window.__ModuleLoader__.load({
       }
 
       function sync() {
-        if (!active || disposed || targetRuntime.getState().phase !== 'thinking') return
+        if (!active || disposed || !awaitingReply) return
         const current = live.current
-        if (current.running) {
+        const running = Boolean(current.running)
+        if (running) {
           sawRunning = true
           if (emptyReplyTimer) {
             clearTimeout(emptyReplyTimer)
             emptyReplyTimer = null
           }
-          return
         }
-        const reply = latestReplyAfter(current.chat, replyBaseline)
-        if (reply) {
-          if (emptyReplyTimer) {
-            clearTimeout(emptyReplyTimer)
-            emptyReplyTimer = null
+        const nodes = assistantNodes(current.chat)
+          .filter((node) => node.seq > replyBaseline && node.text)
+          .sort((left, right) => left.seq - right.seq)
+        for (const node of nodes) {
+          if (speechNodeSeq !== null && node.seq < speechNodeSeq) continue
+          if (node.seq !== speechNodeSeq) {
+            if (speechNodeSeq !== null) consumeSpeech(speechRaw, true)
+            speechNodeSeq = node.seq
+            speechCursor = 0
+            speechRaw = ''
           }
-          void speak(reply.text)
-          return
+          speechRaw = node.text
+          consumeSpeech(speechRaw, node.status !== 'running' || !running)
         }
-        if (sawRunning && !emptyReplyTimer) {
-          emptyReplyTimer = setTimeout(() => {
-            emptyReplyTimer = null
-            if (active && !disposed && targetRuntime.getState().phase === 'thinking') fail('empty-reply')
-          }, 2500)
+        if (nodes.length > 0 && emptyReplyTimer) {
+          clearTimeout(emptyReplyTimer)
+          emptyReplyTimer = null
+        }
+        if (!running) {
+          if (speechNodeSeq !== null) {
+            consumeSpeech(speechRaw, true)
+            replyFinished = true
+            if (replyTimer) {
+              clearTimeout(replyTimer)
+              replyTimer = null
+            }
+          }
+          if (replyFinished) {
+            if (speechHasEnqueued) {
+              if (!speechWorkerActive && speechQueue.length > 0) ensureSpeechWorker()
+              else if (!speechWorkerActive && speechQueue.length === 0) finishSpokenReply()
+            } else if (!emptyReplyTimer) {
+              emptyReplyTimer = setTimeout(() => {
+                emptyReplyTimer = null
+                if (active && !disposed && awaitingReply && !speechHasEnqueued) fail('empty-reply')
+              }, 2500)
+            }
+          } else if (sawRunning && !emptyReplyTimer) {
+            emptyReplyTimer = setTimeout(() => {
+              emptyReplyTimer = null
+              if (active && !disposed && awaitingReply && !speechHasEnqueued) fail('empty-reply')
+            }, 2500)
+          }
         }
       }
 
-      async function speak(rawText) {
-        if (!active || disposed) return
+      function consumeSpeech(raw, final) {
+        const result = takeSpeakableChunks(raw, speechCursor, final)
+        speechCursor = result.cursor
+        for (const chunk of result.chunks) enqueueSpeechChunk(chunk)
+      }
+
+      function enqueueSpeechChunk(chunk) {
+        const text = String(chunk || '').trim()
+        if (!text) return
+        const maxChars = Number(targetRuntime.getState().maxSpeakChars) || 1800
+        const remaining = maxChars - speechCharsEnqueued
+        if (remaining <= 0) {
+          if (targetRuntime.getState().notice !== 'truncated') set({ notice: 'truncated' })
+          return
+        }
+        const piece = text.length > remaining ? text.slice(0, remaining) : text
+        if (!piece) return
+        speechQueue.push(piece)
+        speechCharsEnqueued += piece.length
+        speechHasEnqueued = true
+        if (piece.length < text.length) set({ notice: 'truncated' })
         if (replyTimer) {
           clearTimeout(replyTimer)
           replyTimer = null
         }
-        const maxChars = Number(targetRuntime.getState().maxSpeakChars) || 1800
-        let speech = toSpeechText(rawText)
-        if (!speech) {
-          fail('empty-reply')
-          return
-        }
-        let notice = null
-        if (speech.length > maxChars) {
-          speech = speech.slice(0, maxChars)
-          notice = 'truncated'
-        }
+        ensureSpeechWorker()
+      }
+
+      function ensureSpeechWorker() {
+        if (!active || disposed || speechWorkerActive) return
+        speechWorkerActive = true
+        set({ phase: 'speaking' })
+        void runSpeechWorker(speakId)
+      }
+
+      async function runSpeechWorker(workerId) {
         const id = runId
-        const speechId = ++speakId
-        if (ttsAbort) {
-          try { ttsAbort.abort() } catch { /* already aborted */ }
-        }
-        ttsAbort = new AbortController()
-        set({ phase: 'speaking', reply: speech, notice })
         try {
-          const response = await fetch(API_BASE + '/tts', {
-            method: 'POST',
-            credentials: 'same-origin',
-            cache: 'no-store',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              text: speech,
-              voiceId: targetRuntime.getState().voiceId || undefined,
-              backend: targetRuntime.getState().backendChoice || undefined,
-            }),
-            signal: ttsAbort.signal,
-          })
-          if (!active || disposed || id !== runId || speechId !== speakId) return
-          if (!response.ok) {
-            let code = 'tts-failed'
-            try {
-              const data = await response.json()
-              if (data && data.error && typeof data.error.code === 'string') code = data.error.code
-            } catch { /* no structured error */ }
-            throw codedError(code)
-          }
-          const blob = await response.blob()
-          if (!active || disposed || id !== runId || speechId !== speakId) return
-          if (!blob || blob.size === 0) throw codedError('tts-failed')
-          ttsAbort = null
-          const url = URL.createObjectURL(blob)
-          const player = new window.Audio(url)
-          audio = player
-          audioUrl = url
-          player.onended = () => {
-            if (audio !== player) return
-            audio = null
-            try { URL.revokeObjectURL(url) } catch { /* already revoked */ }
-            audioUrl = null
-            if (active && !disposed && id === runId) {
-              recentFrames = []
-              pendingFrames = []
-              bargeAboveSince = null
-              bargeTriggered = false
-              set({ reply: '', notice: null })
-              void openListening(id)
+          while (active && !disposed && workerId === speakId && speechQueue.length > 0) {
+            const piece = speechQueue.shift()
+            const abort = new AbortController()
+            ttsAbort = abort
+            const response = await fetch(API_BASE + '/tts', {
+              method: 'POST',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                text: piece,
+                voiceId: targetRuntime.getState().voiceId || undefined,
+                backend: targetRuntime.getState().backendChoice || undefined,
+              }),
+              signal: abort.signal,
+            })
+            if (!active || disposed || id !== runId || workerId !== speakId) return
+            if (!response.ok) {
+              let code = 'tts-failed'
+              try {
+                const data = await response.json()
+                if (data && data.error && typeof data.error.code === 'string') code = data.error.code
+              } catch { /* no structured error */ }
+              throw codedError(code)
             }
-          }
-          player.onerror = () => {
-            if (audio === player) fail('audio-play-failed')
-          }
-          try {
-            await player.play()
-          } catch {
-            if (audio === player && speechId === speakId) fail('audio-play-failed')
+            const blob = await response.blob()
+            if (!active || disposed || id !== runId || workerId !== speakId) return
+            if (!blob || blob.size === 0) throw codedError('tts-failed')
+            if (ttsAbort === abort) ttsAbort = null
+            const url = URL.createObjectURL(blob)
+            const player = new window.Audio(url)
+            audio = player
+            audioUrl = url
+            let settlePlayback = null
+            let played = false
+            try {
+              played = await new Promise((resolve, reject) => {
+                settlePlayback = (value) => resolve(Boolean(value))
+                playbackResolve = settlePlayback
+                player.onended = () => resolve(true)
+                player.onerror = () => reject(codedError('audio-play-failed'))
+                try {
+                  const playing = player.play()
+                  if (playing && typeof playing.catch === 'function') {
+                    playing.catch(() => reject(codedError('audio-play-failed')))
+                  }
+                } catch {
+                  reject(codedError('audio-play-failed'))
+                }
+              })
+            } finally {
+              if (audio === player) {
+                audio = null
+                try { URL.revokeObjectURL(url) } catch { /* already revoked */ }
+                if (audioUrl === url) audioUrl = null
+              }
+              if (playbackResolve === settlePlayback) playbackResolve = null
+            }
+            if (!played || !active || disposed || id !== runId || workerId !== speakId) return
           }
         } catch (error) {
-          if (active && !disposed && id === runId && speechId === speakId) fail(errorCodeOf(error, 'tts-failed'))
+          if (active && !disposed && workerId === speakId) {
+            fail(errorCodeOf(error, 'tts-failed'))
+            return
+          }
         }
+        if (!active || disposed || workerId !== speakId) return
+        speechWorkerActive = false
+        if (speechQueue.length > 0) {
+          ensureSpeechWorker()
+          return
+        }
+        if (replyFinished && speechHasEnqueued) finishSpokenReply()
+      }
+
+      function finishSpokenReply() {
+        if (!active || disposed) return
+        const id = runId
+        resetReplyTracking()
+        recentFrames = []
+        pendingFrames = []
+        bargeAboveSince = null
+        bargeTriggered = false
+        set({ reply: '', notice: null })
+        void openListening(id)
       }
 
       function interruptSpeech() {
         if (!active || disposed || targetRuntime.getState().phase !== 'speaking') return
         const id = runId
         stopAudio()
+        resetReplyTracking()
         cancelActiveTurn()
         set({ reply: '', notice: null })
         void openListening(id)

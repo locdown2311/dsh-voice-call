@@ -9,7 +9,7 @@ const source = fs.readFileSync(path.join(directory, '..', 'client.js'), 'utf8').
 const marker = "    return {\n      inject: ['slots', 'locale'],"
 assert.ok(source.includes(marker), 'client export marker changed; update the instrumentation in this test')
 const exposed = [
-  'resampleBlock', 'pcm16Base64', 'toSpeechText', 'assistantNodes', 'latestReplyAfter',
+  'resampleBlock', 'pcm16Base64', 'toSpeechText', 'takeSpeakableChunks', 'assistantNodes', 'latestReplyAfter',
   'latestAssistantSeq', 'realtimeUrl', 'createController', 'runtime', 'DICTIONARIES', 'KNOWN_ERROR_CODES',
 ]
 const instrumented = source.replace(marker, `    globalThis.__vcTest = { ${exposed.join(', ')} };\n${marker}`)
@@ -71,6 +71,24 @@ test('speech text strips code fences, links and markdown noise', () => {
   assert.ok(spoken.includes('Tudo certo'))
   assert.ok(spoken.includes('este link'))
   assert.ok(spoken.includes('Fim.'))
+})
+
+test('streaming speech takes complete sentences, skips code and waits for the rest', () => {
+  const partial = internals.takeSpeakableChunks('Olá! Tudo bem? Ainda estou', 0, false)
+  assert.deepEqual(partial.chunks, ['Olá!', 'Tudo bem?'])
+  assert.equal(partial.cursor, 'Olá! Tudo bem? '.length)
+  const completed = internals.takeSpeakableChunks('Olá! Tudo bem? Ainda estou', partial.cursor, true)
+  assert.deepEqual(completed.chunks, ['Ainda estou'])
+  const withCode = internals.takeSpeakableChunks(
+    'Antes. ```js\nconst valor = 3.14\n``` Depois.',
+    0,
+    true,
+  )
+  assert.deepEqual(withCode.chunks, ['Antes.', 'Depois.'])
+  const openCode = internals.takeSpeakableChunks('Fala. ```js\nconst x = 1', 0, false)
+  assert.deepEqual(openCode.chunks, ['Fala.'])
+  const openCodeEnd = internals.takeSpeakableChunks('Fala. ```js\nconst x = 1', openCode.cursor, true)
+  assert.deepEqual(openCodeEnd.chunks, [])
 })
 
 test('reply selection waits for the final settled assistant message after the baseline', () => {
@@ -285,6 +303,14 @@ test('call controller transcribes, submits, speaks the final reply and listens a
       ],
     },
   }
+  const runningChat = {
+    nodes: {
+      values: () => [
+        node(10, 'settled', 'antiga'),
+        node(16, 'running', 'Olá! O agente está falando agora.'),
+      ],
+    },
+  }
   const newChat2 = {
     nodes: {
       values: () => [
@@ -355,19 +381,22 @@ test('call controller transcribes, submits, speaks the final reply and listens a
     assert.equal(state.transcript, 'olá, tudo bem?')
 
     live.current.running = true
-    live.current.chat = newChat
-    controller.sync()
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    assert.equal(ttsCalls.length, 0, 'must not speak while the agent is still running')
-    live.current.running = false
+    live.current.chat = runningChat
     controller.sync()
     await waitFor(() => ttsCalls.length === 1)
-    assert.equal(ttsCalls[0].text, 'Olá! O agente está falando agora.')
+    await waitFor(() => audioInstances.length === 1)
+    assert.equal(ttsCalls[0].text, 'Olá!')
     assert.equal(ttsCalls[0].voiceId, 'voz-pt')
     assert.equal(ttsCalls[0].backend, 'piper')
-    assert.equal(state.phase, 'speaking')
-    await waitFor(() => audioInstances.length === 1)
+    assert.equal(state.phase, 'speaking', 'first sentence should start before the turn ends')
+    live.current.running = false
+    live.current.chat = newChat
+    controller.sync()
     audioInstances[0].onended?.()
+    await waitFor(() => ttsCalls.length === 2)
+    await waitFor(() => audioInstances.length === 2)
+    assert.equal(ttsCalls[1].text, 'O agente está falando agora.')
+    audioInstances[1].onended?.()
     await waitFor(() => wsInstances.length === 2)
     const ws2 = wsInstances[1]
     assert.ok(ws2.url.includes('token=token-1'))
@@ -411,9 +440,9 @@ test('call controller transcribes, submits, speaks the final reply and listens a
     live.current.chat = newChat2
     live.current.running = false
     controller.sync()
-    await waitFor(() => ttsCalls.length === 2)
+    await waitFor(() => ttsCalls.length === 3)
     assert.equal(state.phase, 'speaking')
-    await waitFor(() => audioInstances.length === 2)
+    await waitFor(() => audioInstances.length === 3)
     live.current.running = true
     await new Promise((resolve) => setTimeout(resolve, 520))
     const processor = processors[processors.length - 1]
@@ -423,8 +452,8 @@ test('call controller transcribes, submits, speaks the final reply and listens a
     processor.onaudioprocess({ inputBuffer: { getChannelData: () => loud } })
     await waitFor(() => state.phase === 'requesting')
     assert.equal(cancelCalls, 1)
-    assert.equal(audioInstances[1].paused, true)
-    assert.equal(audioInstances[1].onended, null)
+    assert.equal(audioInstances[2].paused, true)
+    assert.equal(audioInstances[2].onended, null)
     await waitFor(() => wsInstances.length === 5)
     const ws5 = wsInstances[4]
     assert.ok(ws5.url.includes('language_code=pt'))

@@ -30,13 +30,14 @@ test('config defaults are suitable for Brazilian Portuguese and protect payloads
   const config = resolveConfig({ vadSilenceThresholdSecs: 99, maxSpeakChars: 5 }, {})
   assert.equal(config.language, 'pt')
   assert.equal(config.sampleRate, 16000)
-  assert.equal(config.vadSilenceThresholdSecs, 1)
+  assert.equal(config.vadSilenceThresholdSecs, 0.8)
   assert.equal(config.maxSpeakChars, 1800)
   assert.equal(config.sttModelId, 'scribe_v2_realtime')
   assert.equal(config.ttsModelId, 'eleven_multilingual_v2')
   assert.equal(config.voiceId, '')
   assert.equal(config.bargeInThreshold, 0.035)
   assert.equal(config.bargeInHoldMs, 180)
+  assert.equal(config.utteranceEndDelayMs, 300)
 })
 
 test('status describes the credential without exposing its value', async () => {

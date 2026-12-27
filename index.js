@@ -43,6 +43,7 @@ export function resolveConfig(config = {}, env = process.env) {
   const piperTimeout = Number(configured.piperTimeoutMs)
   const bargeThreshold = Number(configured.bargeInThreshold)
   const bargeHold = Number(configured.bargeInHoldMs)
+  const endpointDelay = Number(configured.utteranceEndDelayMs)
   const requestedBackend = typeof configured.ttsBackend === 'string'
     ? configured.ttsBackend.trim().toLowerCase()
     : 'auto'
@@ -62,7 +63,7 @@ export function resolveConfig(config = {}, env = process.env) {
     commitStrategy: configured.commitStrategy === 'manual' ? 'manual' : 'vad',
     vadSilenceThresholdSecs: Number.isFinite(vadSilence) && vadSilence >= 0.3 && vadSilence <= 3
       ? vadSilence
-      : 1,
+      : 0.8,
     sampleRate: 16000,
     language: typeof configured.language === 'string' && configured.language.trim() !== ''
       ? configured.language.trim()
@@ -83,6 +84,9 @@ export function resolveConfig(config = {}, env = process.env) {
     bargeInHoldMs: Number.isFinite(bargeHold) && bargeHold >= 50 && bargeHold <= 1500
       ? Math.floor(bargeHold)
       : 180,
+    utteranceEndDelayMs: Number.isFinite(endpointDelay) && endpointDelay >= 100 && endpointDelay <= 1500
+      ? Math.floor(endpointDelay)
+      : 300,
   }
 }
 
@@ -565,6 +569,7 @@ export function createVoiceCallHost(options = {}) {
       ttsBackend: resolveTtsBackend(),
       bargeInThreshold: config.bargeInThreshold,
       bargeInHoldMs: config.bargeInHoldMs,
+      utteranceEndDelayMs: config.utteranceEndDelayMs,
     }
   }
 

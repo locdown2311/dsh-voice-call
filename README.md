@@ -49,7 +49,8 @@ ElevenLabs mesmo com os dois disponíveis, use o seletor **Motor de voz** em
    (por exemplo, **Modo do Criador**), perto dos controles de **Subagentes**.
 2. Permita o microfone se o sistema pedir. Fale normalmente e faça uma pausa.
    Quando a fala terminar, o texto é transcrito e enviado ao agente sem você
-   apertar Enviar. A resposta finalizada é lida em voz alta.
+   apertar Enviar. A resposta começa a ser lida em voz alta **em frases**, antes
+   mesmo de o texto inteiro terminar.
 3. Quando a leitura termina, o plugin volta a escutar. Se você começar a falar
    enquanto o agente pensa ou fala, a reprodução para, o turno em andamento é
    cancelado e a nova fala vira o próximo pedido. Clique em **Desligar** (ou
@@ -99,7 +100,8 @@ você enviar ou limpar o rascunho e ligar de novo.
 - A resposta falada é uma versão limpa do texto: blocos de código são
   removidos e marcação Markdown é simplificada. Por padrão a fala é limitada a
   1800 caracteres; se a resposta for maior, o plugin fala o começo e avisa que
-  o restante está no chat.
+  o restante está no chat. As frases são sintetizadas e tocadas em sequência,
+  então a primeira começa a tocar enquanto o agente ainda escreve as próximas.
 - Aprovações de ferramentas, perguntas com opções e permissões continuam
   exigindo sua ação na tela. O modo chamada só envia texto comum e nunca
   aprova nada automaticamente.
@@ -113,14 +115,16 @@ você enviar ou limpar o rascunho e ligar de novo.
 ## Sequência técnica
 
 `Ligar → abrir microfone persistente → pedir token Scribe → WebSocket → pausa
-detectada pelo VAD → transcrição → enviar ao compositor → aguardar o turno →
-pedir o áudio ao TTS → tocar → nova escuta; durante o turno e a fala, o
-microfone monitora o nível localmente e, se você falar, cancela o turno, para
-o áudio e abre uma nova escuta com o áudio do início da fala → Desligar`
+detectada pelo VAD → transcrição → enviar ao compositor → acompanhar o texto do
+assistente enquanto ele ainda está sendo gerado → sintetizar e tocar cada frase
+completa em sequência → nova escuta; durante o turno e a fala, o microfone
+monitora o nível localmente e, se você falar, cancela o turno, para o áudio e
+abre uma nova escuta com o áudio do início da fala → Desligar`
 
 O Host registra rotas autenticadas em `/local/voice-call/`: `status`,
 `config`, `token`, `voices` e `tts`. O cliente consulta a projeção `chat` para
-identificar a resposta finalizada e só age depois que o agente fica ocioso.
+acompanhar o texto do assistente em geração e enfileirar frases completas; ao
+detectar o fim do turno, termina a fila de fala e só então volta a escutar.
 
 ## Runtime local do Piper
 
@@ -171,7 +175,8 @@ no ambiente do processo.
 | `piperPython` | runtime/piper/venv/... | Python do runtime local do Piper |
 | `piperVoicesDir` | runtime/piper/voices | pasta com os modelos `.onnx` do Piper |
 | `piperTimeoutMs` | `90000` | tempo máximo para uma síntese local |
-| `vadSilenceThresholdSecs` | `1` | silêncio que encerra a fala no VAD (0,3 a 3 segundos) |
+| `vadSilenceThresholdSecs` | `0.8` | silêncio que encerra a fala no VAD (0,3 a 3 segundos) |
+| `utteranceEndDelayMs` | `300` | pausa extra após o VAD antes de enviar a fala (100 a 1500 ms) |
 | `maxSpeakChars` | `1800` | limite de caracteres falados (100 a 10000) |
 | `bargeInThreshold` | `0.035` | nível RMS mínimo da sua voz para interromper o agente (0,005 a 0,25) |
 | `bargeInHoldMs` | `180` | tempo que sua voz precisa se manter acima do limiar (50 a 1500 ms) |
@@ -182,9 +187,11 @@ no ambiente do processo.
   síntese local não precisa de internet; a qualidade e a latência da voz
   dependem do modelo Piper e do CPU. Para uma chamada totalmente offline,
   também seria preciso trocar o reconhecimento de fala.
-- Não é uma chamada telefônica nem resposta em streaming: o áudio só é falado
-  depois que o turno termina. O barge-in cancela o turno e a reprodução; não há
-  histórico de áudio, pausa, recuo nem controle de velocidade da leitura.
+- A resposta é falada em frases conforme o texto chega, mas não é uma chamada
+  telefônica nem saída de voz nativa do modelo: o texto continua sendo a fonte,
+  e o primeiro trecho só começa quando a primeira frase está completa. O
+  barge-in cancela o turno e a reprodução; não há histórico de áudio, pausa,
+  recuo nem controle de velocidade da leitura.
 - A detecção de fim de fala usa o VAD do Scribe; hesitações longas podem partir
   uma fala em duas mensagens. Use **Enviar agora** para controlar o momento.
 - Se a resposta contiver apenas ferramentas/chamadas sem texto finalizável, a
@@ -199,6 +206,5 @@ npm test
 ```
 
 Os testes cobrem o Host (token, vozes, Piper local, fallback ElevenLabs, TTS e mapeamento de erros) e o cliente
-(reamostragem de áudio, escolha da resposta finalizada e o ciclo simulado
-escutar → transcrever → enviar → falar → voltar a escutar, incluindo barge-in
-com cancelamento do turno e pré-áudio da fala que interrompeu).
+(reamostragem de áudio, divisão de texto em frases, streaming de fala durante a
+geração, barge-in com cancelamento do turno e pré-áudio da fala que interrompeu).
