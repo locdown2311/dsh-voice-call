@@ -31,6 +31,24 @@ const DEFAULT_PIPER_PYTHON = path.join(
   process.platform === 'win32' ? 'Scripts' : 'bin',
   process.platform === 'win32' ? 'python.exe' : 'python',
 )
+const DEFAULT_KOKORO_ROOT = path.join(MODULE_DIR, 'runtime', 'kokoro')
+const DEFAULT_KOKORO_MODELS_DIR = path.join(DEFAULT_KOKORO_ROOT, 'models')
+const DEFAULT_KOKORO_CACHE_DIR = path.join(DEFAULT_KOKORO_ROOT, 'cache')
+const DEFAULT_KOKORO_PYTHON = path.join(
+  DEFAULT_KOKORO_ROOT,
+  'venv',
+  process.platform === 'win32' ? 'Scripts' : 'bin',
+  process.platform === 'win32' ? 'python.exe' : 'python',
+)
+const DEFAULT_KOKORO_MODEL = path.join(DEFAULT_KOKORO_MODELS_DIR, 'kokoro-v1.0.onnx')
+const DEFAULT_KOKORO_VOICES = path.join(DEFAULT_KOKORO_MODELS_DIR, 'voices-v1.0.bin')
+const KOKORO_WORKER = path.join(MODULE_DIR, 'scripts', 'kokoro_worker.py')
+const KOKORO_DEFAULT_VOICE = 'pf_dora'
+const KOKORO_VOICES = [
+  { id: 'pf_dora', name: 'Dora · Kokoro (pt-BR, feminina)' },
+  { id: 'pm_alex', name: 'Alex · Kokoro (pt-BR, masculina)' },
+  { id: 'pm_santa', name: 'Santa · Kokoro (pt-BR, masculina)' },
+]
 
 function trimBaseUrl(value) {
   return String(value).replace(/\/+$/, '')
@@ -44,6 +62,9 @@ export function resolveConfig(config = {}, env = process.env) {
   const bargeThreshold = Number(configured.bargeInThreshold)
   const bargeHold = Number(configured.bargeInHoldMs)
   const endpointDelay = Number(configured.utteranceEndDelayMs)
+  const kokoroTimeout = Number(configured.kokoroTimeoutMs)
+  const kokoroIdle = Number(configured.kokoroIdleMs)
+  const kokoroSpeed = Number(configured.kokoroSpeed)
   const requestedBackend = typeof configured.ttsBackend === 'string'
     ? configured.ttsBackend.trim().toLowerCase()
     : 'auto'
@@ -72,12 +93,30 @@ export function resolveConfig(config = {}, env = process.env) {
     maxSpeakChars: Number.isFinite(maxSpeak) && maxSpeak >= 100 && maxSpeak <= 10000
       ? Math.floor(maxSpeak)
       : 1800,
-    ttsBackend: ['auto', 'piper', 'elevenlabs'].includes(requestedBackend) ? requestedBackend : 'auto',
+    ttsBackend: ['auto', 'piper', 'kokoro', 'elevenlabs'].includes(requestedBackend)
+      ? requestedBackend
+      : 'auto',
     piperPython: String(configured.piperPython || env.PIPER_PYTHON || DEFAULT_PIPER_PYTHON),
     piperVoicesDir: String(configured.piperVoicesDir || env.PIPER_VOICES_DIR || DEFAULT_PIPER_VOICES_DIR),
     piperTimeoutMs: Number.isFinite(piperTimeout) && piperTimeout >= 1000 && piperTimeout <= 600000
       ? Math.floor(piperTimeout)
       : 90000,
+    kokoroPython: String(configured.kokoroPython || env.KOKORO_PYTHON || DEFAULT_KOKORO_PYTHON),
+    kokoroModel: String(configured.kokoroModel || env.KOKORO_MODEL || DEFAULT_KOKORO_MODEL),
+    kokoroVoices: String(configured.kokoroVoices || env.KOKORO_VOICES || DEFAULT_KOKORO_VOICES),
+    kokoroCacheDir: String(configured.kokoroCacheDir || env.KOKORO_CACHE_DIR || DEFAULT_KOKORO_CACHE_DIR),
+    kokoroLang: typeof configured.kokoroLang === 'string' && configured.kokoroLang.trim() !== ''
+      ? configured.kokoroLang.trim()
+      : 'pt-br',
+    kokoroSpeed: Number.isFinite(kokoroSpeed) && kokoroSpeed >= 0.5 && kokoroSpeed <= 2
+      ? kokoroSpeed
+      : 1,
+    kokoroTimeoutMs: Number.isFinite(kokoroTimeout) && kokoroTimeout >= 1000 && kokoroTimeout <= 600000
+      ? Math.floor(kokoroTimeout)
+      : 120000,
+    kokoroIdleMs: Number.isFinite(kokoroIdle) && kokoroIdle >= 1000 && kokoroIdle <= 3600000
+      ? Math.floor(kokoroIdle)
+      : 180000,
     bargeInThreshold: Number.isFinite(bargeThreshold) && bargeThreshold >= 0.005 && bargeThreshold <= 0.25
       ? bargeThreshold
       : 0.035,
@@ -119,6 +158,14 @@ function pcm16MonoToWav(pcm, sampleRate) {
 function writePiperDiagnostic(message) {
   try {
     const file = path.join(MODULE_DIR, 'runtime', 'piper', 'piper-error.log')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.appendFileSync(file, `[${new Date().toISOString()}] ${message}\n`, 'utf8')
+  } catch { /* diagnostics must never break speech */ }
+}
+
+function writeKokoroDiagnostic(message) {
+  try {
+    const file = path.join(MODULE_DIR, 'runtime', 'kokoro', 'kokoro-error.log')
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.appendFileSync(file, `[${new Date().toISOString()}] ${message}\n`, 'utf8')
   } catch { /* diagnostics must never break speech */ }
@@ -242,6 +289,13 @@ export function createVoiceCallHost(options = {}) {
   let voiceCacheAt = 0
   const VOICE_CACHE_MS = 5 * 60 * 1000
   const runPiper = typeof options.runPiper === 'function' ? options.runPiper : runPiperProcess
+  const runKokoro = typeof options.runKokoro === 'function' ? options.runKokoro : runKokoroProcess
+  let kokoroWorker = null
+  let kokoroStderr = ''
+  let kokoroStdout = ''
+  let kokoroPending = new Map()
+  let kokoroNextId = 1
+  let kokoroIdleTimer = null
 
   function listPiperVoices() {
     let entries
@@ -271,14 +325,29 @@ export function createVoiceCallHost(options = {}) {
     return fs.existsSync(config.piperPython) && listPiperVoices().length > 0
   }
 
+  function listKokoroVoices() {
+    if (!fs.existsSync(config.kokoroModel) || !fs.existsSync(config.kokoroVoices)) return []
+    return KOKORO_VOICES.map((voice) => ({ ...voice }))
+  }
+
+  function kokoroReady() {
+    return fs.existsSync(config.kokoroPython)
+      && fs.existsSync(KOKORO_WORKER)
+      && listKokoroVoices().length > 0
+  }
+
   function resolveTtsBackend() {
     if (config.ttsBackend === 'piper') return 'piper'
+    if (config.ttsBackend === 'kokoro') return 'kokoro'
     if (config.ttsBackend === 'elevenlabs') return 'elevenlabs'
+    if (kokoroReady()) return 'kokoro'
     return piperReady() ? 'piper' : 'elevenlabs'
   }
 
   function requestedTtsBackend(value) {
-    return value === 'piper' || value === 'elevenlabs' ? value : resolveTtsBackend()
+    return value === 'piper' || value === 'kokoro' || value === 'elevenlabs'
+      ? value
+      : resolveTtsBackend()
   }
 
   function runPiperProcess(text, modelPath, sampleRate = 22050) {
@@ -352,6 +421,178 @@ export function createVoiceCallHost(options = {}) {
         log('could not send text to Piper:', error?.message || String(error))
         writePiperDiagnostic(`stdin failed: ${error?.stack || error?.message || String(error)}`)
         finish(reject, codedError('piper-failed', 502))
+      }
+    })
+  }
+
+  function settleKokoro(id, error, audio) {
+    const pending = kokoroPending.get(id)
+    if (!pending) return
+    kokoroPending.delete(id)
+    if (pending.timer) clearTimeout(pending.timer)
+    if (error) pending.reject(error)
+    else pending.resolve(audio)
+    scheduleKokoroIdle()
+  }
+
+  function scheduleKokoroIdle() {
+    if (kokoroIdleTimer) clearTimeout(kokoroIdleTimer)
+    if (kokoroPending.size > 0 || !kokoroWorker) return
+    kokoroIdleTimer = setTimeout(() => {
+      kokoroIdleTimer = null
+      if (kokoroPending.size === 0) stopKokoroWorker('kokoro-failed')
+    }, config.kokoroIdleMs)
+    kokoroIdleTimer.unref?.()
+  }
+
+  function stopKokoroWorker(reason = 'kokoro-failed') {
+    if (kokoroIdleTimer) {
+      clearTimeout(kokoroIdleTimer)
+      kokoroIdleTimer = null
+    }
+    const child = kokoroWorker
+    kokoroWorker = null
+    kokoroStdout = ''
+    for (const pending of kokoroPending.values()) {
+      if (pending.timer) clearTimeout(pending.timer)
+      pending.reject(codedError(reason, 502))
+    }
+    kokoroPending.clear()
+    if (child) {
+      try { child.kill() } catch { /* already stopped */ }
+    }
+  }
+
+  function handleKokoroLine(line) {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    let message
+    try {
+      message = JSON.parse(trimmed)
+    } catch {
+      log('Kokoro worker wrote unexpected output:', trimmed.slice(0, 200))
+      return
+    }
+    if (!message || message.ready || !message.id) return
+    const pending = kokoroPending.get(message.id)
+    if (!pending) return
+    if (!message.ok) {
+      log('Kokoro synthesis failed:', message.error || 'unknown error')
+      writeKokoroDiagnostic(`synthesis failed: ${message.error || 'unknown error'}`)
+      settleKokoro(message.id, codedError('kokoro-failed', 502))
+      return
+    }
+    const file = typeof message.path === 'string' ? message.path : ''
+    if (!file) {
+      settleKokoro(message.id, codedError('kokoro-failed', 502))
+      return
+    }
+    fs.promises.readFile(file).then((audio) => {
+      fs.promises.unlink(file).catch(() => {})
+      if (!audio || audio.length < 44) {
+        settleKokoro(message.id, codedError('kokoro-failed', 502))
+        return
+      }
+      settleKokoro(message.id, null, audio)
+    }).catch((error) => {
+      log('could not read Kokoro audio:', error?.message || String(error))
+      writeKokoroDiagnostic(`read failed: ${error?.stack || error?.message || String(error)}`)
+      settleKokoro(message.id, codedError('kokoro-failed', 502))
+    })
+  }
+
+  function ensureKokoroWorker() {
+    if (kokoroWorker && kokoroWorker.exitCode === null) return kokoroWorker
+    if (!kokoroReady()) throw codedError('kokoro-unavailable', 503)
+    fs.mkdirSync(config.kokoroCacheDir, { recursive: true })
+    let child
+    try {
+      child = spawn(
+        config.kokoroPython,
+        [KOKORO_WORKER, config.kokoroModel, config.kokoroVoices, config.kokoroCacheDir],
+        {
+          windowsHide: true,
+          cwd: path.dirname(config.kokoroPython),
+          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        },
+      )
+    } catch (error) {
+      log('could not start Kokoro:', error?.message || String(error))
+      writeKokoroDiagnostic(`spawn failed: ${error?.stack || error?.message || String(error)}`)
+      throw codedError('kokoro-unavailable', 503)
+    }
+    kokoroWorker = child
+    kokoroStdout = ''
+    kokoroStderr = ''
+    child.stdout.on('data', (chunk) => {
+      kokoroStdout += chunk.toString('utf8')
+      let index
+      while ((index = kokoroStdout.indexOf('\n')) >= 0) {
+        const line = kokoroStdout.slice(0, index)
+        kokoroStdout = kokoroStdout.slice(index + 1)
+        handleKokoroLine(line)
+      }
+      if (kokoroStdout.length > 1024 * 1024) kokoroStdout = kokoroStdout.slice(-4096)
+    })
+    child.stderr.on('data', (chunk) => {
+      kokoroStderr += chunk.toString()
+      if (kokoroStderr.length > 8000) kokoroStderr = kokoroStderr.slice(-8000)
+    })
+    child.stdin.on('error', () => { /* the worker may exit before reading a request */ })
+    child.on('error', (error) => {
+      log('Kokoro worker error:', error?.message || String(error))
+      writeKokoroDiagnostic(`worker error: ${error?.stack || error?.message || String(error)}`)
+      if (kokoroWorker === child) stopKokoroWorker('kokoro-unavailable')
+    })
+    child.on('close', (code) => {
+      if (kokoroWorker !== child) return
+      if (code !== 0 && code !== null) {
+        log(`Kokoro worker exited with code ${code}: ${kokoroStderr.slice(0, 1000)}`)
+        writeKokoroDiagnostic(`exit ${code}: ${kokoroStderr.slice(0, 4000)}`)
+      }
+      if (kokoroIdleTimer) {
+        clearTimeout(kokoroIdleTimer)
+        kokoroIdleTimer = null
+      }
+      kokoroWorker = null
+      kokoroStdout = ''
+      for (const pending of kokoroPending.values()) {
+        if (pending.timer) clearTimeout(pending.timer)
+        pending.reject(codedError('kokoro-failed', 502))
+      }
+      kokoroPending.clear()
+    })
+    return child
+  }
+
+  function runKokoroProcess(text, voice, speed, lang) {
+    return new Promise((resolve, reject) => {
+      let child
+      try {
+        child = ensureKokoroWorker()
+      } catch (error) {
+        reject(error)
+        return
+      }
+      const id = kokoroNextId++
+      if (kokoroIdleTimer) {
+        clearTimeout(kokoroIdleTimer)
+        kokoroIdleTimer = null
+      }
+      const timer = setTimeout(() => {
+        if (!kokoroPending.has(id)) return
+        kokoroPending.delete(id)
+        stopKokoroWorker('kokoro-failed')
+        reject(codedError('kokoro-timeout', 504))
+      }, config.kokoroTimeoutMs)
+      kokoroPending.set(id, { resolve, reject, timer })
+      try {
+        child.stdin.write(JSON.stringify({ id, text, voice, speed, lang }) + '\n')
+      } catch (error) {
+        clearTimeout(timer)
+        kokoroPending.delete(id)
+        reject(codedError('kokoro-failed', 502))
       }
     })
   }
@@ -531,6 +772,17 @@ export function createVoiceCallHost(options = {}) {
         defaultVoiceId: preferred || femaleDefault,
       }
     }
+    if (backend === 'kokoro') {
+      const voices = listKokoroVoices()
+      if (!kokoroReady() || voices.length === 0) throw codedError('kokoro-unavailable', 503)
+      const ids = new Set(voices.map((voice) => voice.id))
+      const preferred = config.voiceId && ids.has(config.voiceId) ? config.voiceId : ''
+      return {
+        backend,
+        voices: voices.map(({ id, name }) => ({ id, name })),
+        defaultVoiceId: preferred || KOKORO_DEFAULT_VOICE,
+      }
+    }
     return { backend, ...(await listVoices()) }
   }
 
@@ -549,10 +801,27 @@ export function createVoiceCallHost(options = {}) {
     return audio
   }
 
+  async function synthesizeKokoro(text, requestedVoiceId) {
+    if (typeof text !== 'string' || text.trim() === '') throw codedError('empty-text', 400)
+    const spoken = text.trim()
+    if (spoken.length > config.maxSpeakChars) throw codedError('text-too-long', 400)
+    if (!kokoroReady()) throw codedError('kokoro-unavailable', 503)
+    const voices = listKokoroVoices()
+    if (voices.length === 0) throw codedError('kokoro-unavailable', 503)
+    const voice = voices.find((entry) => entry.id === requestedVoiceId)
+      || voices.find((entry) => entry.id === config.voiceId)
+      || voices.find((entry) => entry.id === KOKORO_DEFAULT_VOICE)
+      || voices[0]
+    const audio = await runKokoro(spoken, voice.id, config.kokoroSpeed, config.kokoroLang)
+    if (!audio || audio.length < 44) throw codedError('kokoro-failed', 502)
+    return audio
+  }
+
   async function synthesizeConfigured(text, requestedVoiceId, requestedBackend) {
-    return requestedTtsBackend(requestedBackend) === 'piper'
-      ? synthesizePiper(text, requestedVoiceId)
-      : synthesize(text, requestedVoiceId)
+    const backend = requestedTtsBackend(requestedBackend)
+    if (backend === 'piper') return synthesizePiper(text, requestedVoiceId)
+    if (backend === 'kokoro') return synthesizeKokoro(text, requestedVoiceId)
+    return synthesize(text, requestedVoiceId)
   }
 
   function publicConfig() {
@@ -567,6 +836,7 @@ export function createVoiceCallHost(options = {}) {
       maxSpeakChars: config.maxSpeakChars,
       ttsModelId: config.ttsModelId,
       ttsBackend: resolveTtsBackend(),
+      kokoroAvailable: kokoroReady(),
       bargeInThreshold: config.bargeInThreshold,
       bargeInHoldMs: config.bargeInHoldMs,
       utteranceEndDelayMs: config.utteranceEndDelayMs,
@@ -603,6 +873,7 @@ export function createVoiceCallHost(options = {}) {
             ...status,
             ttsBackend: resolveTtsBackend(),
             piperAvailable: piperReady(),
+            kokoroAvailable: kokoroReady(),
           },
         })
         return
@@ -636,7 +907,10 @@ export function createVoiceCallHost(options = {}) {
         const audio = await synthesizeConfigured(body.text, body.voiceId, backend)
         if (!res.writableEnded) {
           res.statusCode = 200
-          res.setHeader('content-type', backend === 'piper' ? 'audio/wav' : 'audio/mpeg')
+          res.setHeader(
+            'content-type',
+            backend === 'piper' || backend === 'kokoro' ? 'audio/wav' : 'audio/mpeg',
+          )
           res.setHeader('content-length', String(audio.length))
           res.setHeader('cache-control', 'no-store')
           res.setHeader('x-content-type-options', 'nosniff')
@@ -669,12 +943,15 @@ export function createVoiceCallHost(options = {}) {
     listVoices,
     synthesize,
     listPiperVoices,
+    listKokoroVoices,
     listConfiguredVoices,
     synthesizePiper,
+    synthesizeKokoro,
     synthesizeConfigured,
     resolveTtsBackend,
     requestedTtsBackend,
     piperReady,
+    kokoroReady,
     handle: route,
   }
 }
@@ -704,6 +981,10 @@ export function apply(ctx, config = {}) {
       piperPython: resolved.piperPython,
       piperVoicesDir: resolved.piperVoicesDir,
       piperReady: host.piperReady(),
+      kokoroPython: resolved.kokoroPython,
+      kokoroModel: resolved.kokoroModel,
+      kokoroVoices: resolved.kokoroVoices,
+      kokoroReady: host.kokoroReady(),
       ttsBackend: host.resolveTtsBackend(),
     }
     const file = path.join(MODULE_DIR, 'runtime', 'piper', 'host-diagnostics.json')

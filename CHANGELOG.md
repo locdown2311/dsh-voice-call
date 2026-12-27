@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.0 — 2026-12-27
+
+- Novo motor **Kokoro local**, com as vozes brasileiras `pf_dora` (Dora,
+  feminina, padrão), `pm_alex` (Alex) e `pm_santa` (Santa).
+- O Host mantém um worker Python persistente para o Kokoro: o modelo é carregado
+  uma vez e reutilizado entre frases, com encerramento automático após
+  `kokoroIdleMs` sem uso. A primeira frase inclui o carregamento; as seguintes
+  ficam bem mais rápidas.
+- O padrão `auto` agora prefere Kokoro, depois Piper e, por último, ElevenLabs.
+  A escolha manual na página **Plugins → Modo chamada → Voz e privacidade**
+  continua tendo prioridade e agora inclui **Kokoro local**.
+- Novos scripts `scripts/install-kokoro.ps1`, `scripts/install_kokoro.py` e
+  `scripts/download_kokoro_models.py`, com versões fixas e download direto de
+  wheels para evitar o resolvedor lento do `pip`.
+- Novas mensagens de erro e avisos de privacidade para o Kokoro, além de testes
+  de listagem de vozes, síntese local, fallback e ausência do runtime.
+
 ## 1.1.0 — 2026-12-27
 
 - A resposta falada agora começa antes do fim do texto: o cliente acompanha o

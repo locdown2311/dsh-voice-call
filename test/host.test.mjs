@@ -15,6 +15,15 @@ function makePiperVoicesDir() {
   return dir
 }
 
+function makeKokoroFiles() {
+  const dir = fs.mkdtempSync(path.join(TEST_DIR, '.tmp-kokoro-'))
+  const model = path.join(dir, 'kokoro-v1.0.onnx')
+  const voices = path.join(dir, 'voices-v1.0.bin')
+  fs.writeFileSync(model, Buffer.alloc(16))
+  fs.writeFileSync(voices, Buffer.alloc(16))
+  return { dir, model, voices }
+}
+
 function fakeCredentials(configured = true) {
   return {
     async resolve(ref) {
@@ -38,6 +47,10 @@ test('config defaults are suitable for Brazilian Portuguese and protect payloads
   assert.equal(config.bargeInThreshold, 0.035)
   assert.equal(config.bargeInHoldMs, 180)
   assert.equal(config.utteranceEndDelayMs, 300)
+  assert.equal(config.kokoroLang, 'pt-br')
+  assert.equal(config.kokoroSpeed, 1)
+  assert.equal(config.kokoroTimeoutMs, 120000)
+  assert.equal(config.kokoroIdleMs, 180000)
 })
 
 test('status describes the credential without exposing its value', async () => {
@@ -236,11 +249,15 @@ test('auto backend falls back to ElevenLabs when Piper is not installed', () => 
       ttsBackend: 'auto',
       piperPython: path.join(TEST_DIR, 'nao-existe-python.exe'),
       piperVoicesDir: path.join(TEST_DIR, 'nao-existem-vozes'),
+      kokoroPython: path.join(TEST_DIR, 'nao-existe-kokoro.exe'),
+      kokoroModel: path.join(TEST_DIR, 'nao-existe-kokoro.onnx'),
+      kokoroVoices: path.join(TEST_DIR, 'nao-existem-vozes.bin'),
     },
     env: {},
   })
   assert.equal(host.resolveTtsBackend(), 'elevenlabs')
   assert.equal(host.piperReady(), false)
+  assert.equal(host.kokoroReady(), false)
 })
 
 test('the request can choose Piper or ElevenLabs independently of the default config', async () => {
@@ -266,6 +283,7 @@ test('the request can choose Piper or ElevenLabs independently of the default co
     })
     assert.equal(host.requestedTtsBackend('elevenlabs'), 'elevenlabs')
     assert.equal(host.requestedTtsBackend('piper'), 'piper')
+    assert.equal(host.requestedTtsBackend('kokoro'), 'kokoro')
     assert.equal(host.requestedTtsBackend(undefined), 'piper')
     const cloudVoices = await host.listConfiguredVoices('elevenlabs')
     assert.equal(cloudVoices.backend, 'elevenlabs')
@@ -282,5 +300,72 @@ test('the request can choose Piper or ElevenLabs independently of the default co
     assert.deepEqual(piperCalls, ['Voz local'])
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Kokoro lists Brazilian voices and synthesizes locally without calling the cloud', async () => {
+  const files = makeKokoroFiles()
+  const calls = []
+  try {
+    const audio = Buffer.alloc(128, 0x33)
+    const host = createVoiceCallHost({
+      config: {
+        ttsBackend: 'kokoro',
+        kokoroPython: process.execPath,
+        kokoroModel: files.model,
+        kokoroVoices: files.voices,
+      },
+      env: {},
+      fetchImpl: async () => { throw new Error('must not call the cloud') },
+      runKokoro: async (text, voice, speed, lang) => {
+        calls.push({ text, voice, speed, lang })
+        return audio
+      },
+    })
+    assert.equal(host.kokoroReady(), true)
+    assert.equal(host.resolveTtsBackend(), 'kokoro')
+    const listed = await host.listConfiguredVoices()
+    assert.equal(listed.backend, 'kokoro')
+    assert.equal(listed.defaultVoiceId, 'pf_dora')
+    assert.deepEqual(listed.voices.map((voice) => voice.id), ['pf_dora', 'pm_alex', 'pm_santa'])
+    const result = await host.synthesizeConfigured('Olá, Kokoro!', 'pm_alex', 'kokoro')
+    assert.deepEqual(result, audio)
+    assert.deepEqual(calls, [{ text: 'Olá, Kokoro!', voice: 'pm_alex', speed: 1, lang: 'pt-br' }])
+  } finally {
+    fs.rmSync(files.dir, { recursive: true, force: true })
+  }
+})
+
+test('Kokoro reports a clear error when its runtime or model files are missing', async () => {
+  const host = createVoiceCallHost({
+    config: {
+      ttsBackend: 'kokoro',
+      kokoroPython: process.execPath,
+      kokoroModel: path.join(TEST_DIR, 'nao-existe-kokoro.onnx'),
+      kokoroVoices: path.join(TEST_DIR, 'nao-existem-vozes.bin'),
+    },
+    env: {},
+  })
+  await assert.rejects(() => host.listConfiguredVoices(), (error) => error.code === 'kokoro-unavailable')
+  await assert.rejects(() => host.synthesizeKokoro('Oi', 'pf_dora'), (error) => error.code === 'kokoro-unavailable')
+  assert.equal(host.kokoroReady(), false)
+})
+
+test('auto backend prefers Kokoro when it is installed', () => {
+  const files = makeKokoroFiles()
+  try {
+    const host = createVoiceCallHost({
+      config: {
+        ttsBackend: 'auto',
+        kokoroPython: process.execPath,
+        kokoroModel: files.model,
+        kokoroVoices: files.voices,
+      },
+      env: {},
+    })
+    assert.equal(host.kokoroReady(), true)
+    assert.equal(host.resolveTtsBackend(), 'kokoro')
+  } finally {
+    fs.rmSync(files.dir, { recursive: true, force: true })
   }
 })

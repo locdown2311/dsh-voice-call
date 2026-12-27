@@ -133,6 +133,10 @@ test('Portuguese and English labels match and every visible error code is transl
   assert.equal(en['button.idle'], 'Call')
   assert.equal(pt['button.idle'], 'Ligar')
   assert.equal(pt['button.hangup'], 'Desligar')
+  assert.ok(en['settings.backendKokoro'])
+  assert.ok(pt['settings.backendKokoroDescription'])
+  assert.ok(en['note.voiceKokoro'])
+  assert.ok(pt['note.voiceKokoro'])
   for (const code of internals.KNOWN_ERROR_CODES) {
     assert.ok(en[`error.${code}`], `missing English error.${code}`)
     assert.ok(pt[`error.${code}`], `missing Portuguese error.${code}`)
@@ -158,11 +162,13 @@ test('voice choice and privacy notes live on the plugin page, not in the chat do
   assert.equal(source.includes("className: 'vc-note'"), false)
 })
 
-test('plugin page can choose Piper or ElevenLabs and sends the choice with each request', () => {
+test('plugin page can choose Piper, Kokoro or ElevenLabs and sends the choice with each request', () => {
   assert.match(source, /const BACKEND_STORAGE_KEY = 'dsh\.voice-call\.backend'/)
   assert.match(source, /name: 'vc-tts-backend'/)
   assert.match(source, /value: 'piper'/)
+  assert.match(source, /value: 'kokoro'/)
   assert.match(source, /value: 'elevenlabs'/)
+  assert.match(source, /value === 'kokoro'/)
   assert.match(source, /backend: targetRuntime\.getState\(\)\.backendChoice \|\| undefined/)
 })
 
